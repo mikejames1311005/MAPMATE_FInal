@@ -17,6 +17,9 @@ import com.mapmate.data.remote.LocationUpdateRequest
 import com.mapmate.data.remote.MapMateRepository
 import com.mapmate.data.remote.TransportMode
 import com.mapmate.telemetry.KMotionStatus
+import com.mapmate.telemetry.KTransportMode
+import com.mapmate.telemetry.SpeedSmoother
+import com.mapmate.telemetry.TransportClassifier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -31,6 +34,14 @@ class MapMateSyncCoordinator(
     private val appContext = context.applicationContext
     private val locationClient = LocationServices.getFusedLocationProviderClient(appContext)
 
+    // ── Module B: speed smoothing + transport classification ──────────────────
+    // One smoother and one classifier per coordinator instance (= per user session).
+    // Both are stateful: smoother holds the rolling window, classifier holds hysteresis.
+    // reset() is called when GPS is lost so stale samples don't pollute the next fix.
+    private val speedSmoother = SpeedSmoother(windowSize = 5)
+    private val transportClassifier = TransportClassifier()
+    // ─────────────────────────────────────────────────────────────────────────
+
     @SuppressLint("MissingPermission")
     fun startActiveLocationSync(scope: CoroutineScope): Job {
         return scope.launch {
@@ -42,6 +53,14 @@ class MapMateSyncCoordinator(
                         .await()
 
                     if (location != null) {
+                        // ── Step 1: smooth the raw GPS speed ─────────────────
+                        // location.speed is noisy on a stationary phone (0.3–1.5 m/s
+                        // of multipath / fused-provider drift). Run it through the
+                        // 5-sample rolling average before any classification.
+                        val rawSpeed = if (location.hasSpeed()) location.speed else 0f
+                        val smoothedSpeed = speedSmoother.add(rawSpeed)
+                        // ─────────────────────────────────────────────────────
+
                         // publish to the shared holder so refreshFeed can pass coords to the server
                         SelfLocationState.location.value = location.latitude to location.longitude
 
@@ -49,18 +68,30 @@ class MapMateSyncCoordinator(
                         SelfLocationState.lastGoodFixAtMs = System.currentTimeMillis()
                         SelfLocationState.gpsLost = false
 
-                        // motion status from the raw GPS speed (0 mps when speed not available)
-                        val speedMps = if (location.hasSpeed()) location.speed else 0f
-                        SelfLocationState.motionStatus = KMotionStatus.fromSpeed(speedMps)
+                        // ── Step 2: derive motion status from SMOOTHED speed ──
+                        // Previously used raw speed → 0.8 m/s indoor GPS noise
+                        // was enough to flip to WALKING. Smoothed speed stays
+                        // near 0 when the phone is stationary.
+                        SelfLocationState.motionStatus = KMotionStatus.fromSpeed(smoothedSpeed)
+                        // ─────────────────────────────────────────────────────
+
+                        // ── Step 3: classify transport mode with hysteresis ───
+                        // Previously an inline when() with no confirmation window:
+                        // a single noisy reading instantly became the reported mode.
+                        // TransportClassifier requires 3 consecutive confirmations
+                        // before committing (5 for CAR→WALK), eliminating flicker.
+                        val kMode = transportClassifier.classify(smoothedSpeed)
+                        val remoteMode = kMode.toRemoteTransportMode()
+                        // ─────────────────────────────────────────────────────
 
                         repository.updateMyLocation(
                             LocationUpdateRequest(
                                 lat = location.latitude,
                                 lng = location.longitude,
                                 accuracyMeters = location.accuracy.toDouble(),
-                                speedMps = if (location.hasSpeed()) location.speed.toDouble() else null,
+                                speedMps = smoothedSpeed.toDouble(),
                                 headingDegrees = if (location.hasBearing()) location.bearing.toDouble() else null,
-                                transportMode = inferTransportMode(location),
+                                transportMode = remoteMode,
                                 isBackground = false,
                             ),
                         )
@@ -71,6 +102,10 @@ class MapMateSyncCoordinator(
                             System.currentTimeMillis() - lastGood > GPS_LOST_THRESHOLD_MS
                         ) {
                             SelfLocationState.gpsLost = true
+                            // reset both stateful components so stale window samples
+                            // don't corrupt the classification when GPS returns
+                            speedSmoother.reset()
+                            transportClassifier.reset()
                         }
                     }
                 }
@@ -121,23 +156,17 @@ class MapMateSyncCoordinator(
         return when {
             rawStatus == BatteryManager.BATTERY_STATUS_CHARGING -> BatteryStatus.Charging
             rawStatus == BatteryManager.BATTERY_STATUS_FULL -> BatteryStatus.Full
-            percent != null && percent <= 15 -> BatteryStatus.Low  // req: SRS-DI-006 threshold
+            percent != null && percent <= 15 -> BatteryStatus.Low
             percent != null -> BatteryStatus.Normal
             else -> BatteryStatus.Unknown
         }
     }
 
-    private fun inferTransportMode(location: Location): TransportMode {
-        val speedMps = if (location.hasSpeed()) location.speed else return TransportMode.Unknown
-
-        return when {
-            speedMps < 0.7f -> TransportMode.Still
-            speedMps < 2.3f -> TransportMode.Walk
-            speedMps < 7.5f -> TransportMode.Bike
-            speedMps < 36f -> TransportMode.Car
-            else -> TransportMode.Unknown
-        }
-    }
+    // ── inferTransportMode() removed ─────────────────────────────────────────
+    // The old inline function had no hysteresis and its own threshold set that
+    // disagreed with TransportClassifier. TransportClassifier.classify() now
+    // handles all transport classification in real mode, matching demo mode.
+    // ─────────────────────────────────────────────────────────────────────────
 
     private companion object {
         const val ACTIVE_LOCATION_INTERVAL_MS = 3_000L
@@ -145,4 +174,15 @@ class MapMateSyncCoordinator(
         // UC-T4: flag gps-lost after 60s without a successful fix
         const val GPS_LOST_THRESHOLD_MS = 60_000L
     }
+}
+
+// ── KTransportMode → remote TransportMode mapping ────────────────────────────
+// Kept as a private extension so the mapping is co-located with the coordinator
+// that uses it, without polluting the telemetry package.
+private fun KTransportMode.toRemoteTransportMode(): TransportMode = when (this) {
+    KTransportMode.WALK    -> TransportMode.Walk
+    KTransportMode.BIKE    -> TransportMode.Bike
+    KTransportMode.CAR     -> TransportMode.Car
+    KTransportMode.SHIP    -> TransportMode.Ship
+    KTransportMode.UNKNOWN -> TransportMode.Unknown
 }
